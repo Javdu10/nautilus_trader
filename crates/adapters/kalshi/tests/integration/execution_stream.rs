@@ -670,12 +670,9 @@ async fn saved_netting_excludes_cached_instruments_and_position_history(
         assert!(output.try_recv().is_err());
         assert_eq!(cache.borrow().order(&"cached-netted".into()).unwrap().status(), OrderStatus::Initialized);
         let order = cache.borrow().order(&"cached-netted".into()).unwrap().clone();
-        client.submit_order(SubmitOrder::from_order(&order, order.trader_id(), Some(client.client_id()),
-            None, UUID4::new(), UnixNanos::from(1))).unwrap();
-        let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = output.recv().await.unwrap() else {
-            panic!("expected netting rejection");
-        };
-        assert!(denied.reason.contains("netting"));
+        let e = client.submit_order(SubmitOrder::from_order(&order, order.trader_id(), Some(client.client_id()),
+            None, UUID4::new(), UnixNanos::from(1))).unwrap_err();
+        assert!(e.to_string().contains("netting"));
         assert!(peer.submissions.writes.lock().unwrap().is_empty());
         client.disconnect().await.unwrap();
     }).await.unwrap();

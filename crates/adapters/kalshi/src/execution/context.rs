@@ -59,7 +59,8 @@ use crate::{
 /// Execution state the private stream uses to turn venue evidence into order events.
 #[derive(Debug)]
 pub struct PrivateState {
-    pub(super) netted_events: HashSet<Ustr>,
+    pub(super) netted_instruments: HashSet<InstrumentId>,
+    netted_events: HashSet<Ustr>,
     pub(super) ledger: AccountLedger,
     pub(super) barrier: Arc<Mutex<SettlementBarrier>>,
     pub(super) orders: HashMap<ClientOrderId, PrivateOrder>,
@@ -95,6 +96,7 @@ impl PrivateState {
     )]
     pub fn new() -> Self {
         Self {
+            netted_instruments: HashSet::new(),
             netted_events: HashSet::new(),
             ledger: AccountLedger::new(),
             barrier: Arc::new(Mutex::new(SettlementBarrier::default())),
@@ -120,17 +122,31 @@ impl PrivateState {
     }
 
     pub(super) fn is_netted(&self, instrument: &BinaryOption) -> bool {
-        instrument
-            .event_id
-            .is_some_and(|event| self.netted_events.contains(&event))
+        self.netted_instruments.contains(&instrument.id)
+            || instrument
+                .event_id
+                .is_some_and(|event| self.netted_events.contains(&event))
     }
 
-    pub(super) fn record_netted_events(&mut self, events: HashSet<Ustr>) {
-        for event in events {
-            if self.netted_events.insert(event) {
-                log::warn!("Ignoring Kalshi event {event}: saved position netting is enabled");
+    pub(super) fn record_netted_positions<'a>(
+        &mut self,
+        positions: impl Iterator<Item = &'a MarketPosition>,
+        definitions: &HashMap<InstrumentId, BinaryOption>,
+    ) -> anyhow::Result<()> {
+        for position in positions.filter(|position| position.netting_enabled) {
+            let id = crate::common::parse::parse_instrument_id(&position.ticker)?;
+            if self.netted_instruments.insert(id) {
+                log::warn!("Ignoring Kalshi instrument {id}: saved position netting is enabled");
             }
         }
+
+        self.netted_events.extend(
+            definitions
+                .values()
+                .filter(|definition| self.netted_instruments.contains(&definition.id))
+                .filter_map(|definition| definition.event_id),
+        );
+        Ok(())
     }
 
     pub(super) fn exclude_netting(
@@ -138,11 +154,13 @@ impl PrivateState {
         snapshot: &mut super::snapshot::KalshiExecutionSnapshot,
         definitions: &HashMap<InstrumentId, BinaryOption>,
     ) {
-        let excluded: HashSet<_> = definitions
-            .values()
-            .filter(|definition| self.is_netted(definition))
-            .map(|definition| definition.id)
-            .collect();
+        let mut excluded = self.netted_instruments.clone();
+        excluded.extend(
+            definitions
+                .values()
+                .filter(|definition| self.is_netted(definition))
+                .map(|definition| definition.id),
+        );
 
         for order in snapshot.orders.iter().filter(|order| {
             crate::common::parse::parse_instrument_id(&order.ticker)
@@ -2302,6 +2320,52 @@ mod tests {
         let event: Event =
             serde_json::from_value(f["definitions"]["live"]["event"].clone()).unwrap();
         parse_instrument(&market, &event, UnixNanos::from(1)).unwrap()
+    }
+
+    #[rstest]
+    fn position_flag_excludes_instrument_without_a_definition(
+        #[values(false, true)] enabled: bool,
+    ) {
+        let instrument = instrument();
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position: MarketPosition =
+            serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
+        position.ticker = instrument.id.symbol.to_string();
+        position.position_fp.0 = Decimal::ZERO;
+        position.netting_enabled = enabled;
+        let mut state = PrivateState::new();
+
+        state
+            .record_netted_positions(std::iter::once(&position), &HashMap::new())
+            .unwrap();
+
+        assert_eq!(state.is_netted(&instrument), enabled);
+    }
+
+    #[rstest]
+    fn loaded_event_metadata_excludes_sibling_instruments() {
+        let instrument = instrument();
+        let mut sibling = instrument.clone();
+        sibling.id = "SIBLING.KALSHI".into();
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position: MarketPosition =
+            serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
+        position.ticker = instrument.id.symbol.to_string();
+        position.netting_enabled = true;
+        let definitions = HashMap::from([
+            (instrument.id, instrument.clone()),
+            (sibling.id, sibling.clone()),
+        ]);
+        let mut state = PrivateState::new();
+
+        state
+            .record_netted_positions(std::iter::once(&position), &definitions)
+            .unwrap();
+
+        assert!(state.is_netted(&instrument));
+        assert!(state.is_netted(&sibling));
     }
 
     fn source(instrument: &BinaryOption, side: OrderSide) -> VenueOrder {

@@ -233,6 +233,17 @@ impl KalshiExecutionClient {
         ts_init: UnixNanos,
     ) -> anyhow::Result<Option<BinaryOption>> {
         let id = parse_instrument_id(ticker)?;
+
+        if self
+            .private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .netted_instruments
+            .contains(&id)
+        {
+            return Ok(None);
+        }
+
         let known = self.definitions.borrow().get(&id).cloned();
         let cached = known
             .map(InstrumentAny::BinaryOption)
@@ -272,6 +283,16 @@ impl KalshiExecutionClient {
     }
 
     fn excluded_ticker(&self, ticker: &str) -> bool {
+        if parse_instrument_id(ticker).is_ok_and(|id| {
+            self.private
+                .lock()
+                .expect("private state lock is not poisoned")
+                .netted_instruments
+                .contains(&id)
+        }) {
+            return true;
+        }
+
         parse_instrument_id(ticker)
             .ok()
             .and_then(|id| self.definitions.borrow().get(&id).cloned())
@@ -1372,13 +1393,10 @@ impl ExecutionClient for KalshiExecutionClient {
             max_pages,
         )
         .await?;
-        let definitions = self.definitions.borrow().clone();
-        let events =
-            snapshot::load_netted_events(&self.http, positions.iter(), &definitions).await?;
         self.private
             .lock()
             .expect("private state lock is not poisoned")
-            .record_netted_events(events);
+            .record_netted_positions(positions.iter(), &self.definitions.borrow())?;
         let mut reports = Vec::new();
 
         for value in &positions {
@@ -1421,17 +1439,13 @@ impl ExecutionClient for KalshiExecutionClient {
             requested_at,
         )
         .await?;
-        let definitions = self.definitions.borrow().clone();
-        let events = snapshot::load_netted_events(
-            &self.http,
-            snapshot.positions.iter().chain(&snapshot.positions_settled),
-            &definitions,
-        )
-        .await?;
         self.private
             .lock()
             .expect("private state lock is not poisoned")
-            .record_netted_events(events);
+            .record_netted_positions(
+                snapshot.positions.iter().chain(&snapshot.positions_settled),
+                &self.definitions.borrow(),
+            )?;
         let mut orders = Vec::new();
         let mut omitted = 0;
 

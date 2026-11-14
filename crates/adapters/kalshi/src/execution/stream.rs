@@ -174,16 +174,6 @@ impl PrivateStream {
         };
 
         let (balance, mut snapshot) = self.collect(receiver, &query, start).await?;
-        let events = super::snapshot::load_netted_events(
-            &self.http,
-            snapshot.positions.iter().chain(&snapshot.positions_settled),
-            &self.definitions,
-        )
-        .await?;
-        self.state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .record_netted_events(events);
         self.load_definitions(&snapshot, &[]).await?;
         self.state
             .lock()
@@ -761,14 +751,6 @@ impl PrivateStream {
             needed.insert(position.ticker.clone());
         }
 
-        needed.extend(
-            snapshot
-                .positions_settled
-                .iter()
-                .filter(|position| position.netting_enabled)
-                .map(|position| position.ticker.clone()),
-        );
-
         {
             let state = self
                 .state
@@ -785,25 +767,36 @@ impl PrivateStream {
             }
         }
 
+        let mut loaded = Vec::new();
+
         for ticker in needed {
             let id = crate::common::parse::parse_instrument_id(&ticker)?;
             if !self.definitions.contains_key(&id) {
                 let definition = load_definition(&self.http, &ticker, snapshot.ts_init).await?;
                 super::validate_definition(&definition, self.config.exchange_index)?;
-                if !self
-                    .state
-                    .lock()
-                    .expect("private state lock is not poisoned")
-                    .is_netted(&definition)
-                    && let Some(sender) = &self.data_sender
-                {
-                    let data = InstrumentAny::BinaryOption(definition.clone()).into();
-                    sender
-                        .send(DataEvent::Data(data))
-                        .map_err(|_| anyhow::anyhow!("private instrument receiver closed"))?;
-                }
-
                 self.definitions.insert(id, definition);
+                loaded.push(id);
+            }
+        }
+
+        let mut state = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
+        state.record_netted_positions(
+            snapshot.positions.iter().chain(&snapshot.positions_settled),
+            &self.definitions,
+        )?;
+
+        for id in loaded {
+            let definition = &self.definitions[&id];
+            if !state.is_netted(definition)
+                && let Some(sender) = &self.data_sender
+            {
+                let data = InstrumentAny::BinaryOption(definition.clone()).into();
+                sender
+                    .send(DataEvent::Data(data))
+                    .map_err(|_| anyhow::anyhow!("private instrument receiver closed"))?;
             }
         }
 
